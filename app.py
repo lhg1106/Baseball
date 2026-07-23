@@ -1,16 +1,18 @@
+import copy
+import io
+import json
+import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import date, timedelta
 from typing import Dict, List, Optional, Tuple
 
 import pandas as pd
 import streamlit as st
 
 
-# ============================================================
-# 1. 기본 설정
-# ============================================================
 st.set_page_config(
-    page_title="KBO 경기 시뮬레이터",
+    page_title="KBO 시즌 시뮬레이터",
     page_icon="⚾",
     layout="wide",
 )
@@ -28,722 +30,821 @@ KBO_TEAMS = [
     "키움 히어로즈",
 ]
 
-# 실제 성적을 넣기 전 사용하는 중립 능력치입니다.
-# 모든 팀이 같은 조건에서 시작합니다.
-DEFAULT_BATTER_RATING = {
-    "contact": 50,      # 콘택트
-    "power": 50,        # 장타력
-    "discipline": 50,   # 선구안
-    "speed": 50,        # 주력
+# 2026 실제 개막 2연전 대진
+OPENING_MATCHUPS = [
+    ("KT 위즈", "LG 트윈스"),
+    ("키움 히어로즈", "한화 이글스"),
+    ("KIA 타이거즈", "SSG 랜더스"),
+    ("롯데 자이언츠", "삼성 라이온즈"),
+    ("두산 베어스", "NC 다이노스"),
+]
+
+DEFAULT_TEAM_RATINGS = {
+    team: {"offense": 50, "pitching": 50, "defense": 50}
+    for team in KBO_TEAMS
 }
 
-DEFAULT_PITCHER_RATING = {
-    "stuff": 50,        # 구위
-    "control": 50,      # 제구
-    "stamina": 80,      # 체력
+
+@dataclass
+class TeamRecord:
+    team: str
+    wins: int = 0
+    losses: int = 0
+    draws: int = 0
+    runs_for: int = 0
+    runs_against: int = 0
+
+    @property
+    def games(self) -> int:
+        return self.wins + self.losses + self.draws
+
+    @property
+    def winning_percentage(self) -> float:
+        decisions = self.wins + self.losses
+        return self.wins / decisions if decisions else 0.0
+
+
+@dataclass
+class ScheduledGame:
+    game_id: int
+    game_date: str
+    away: str
+    home: str
+    venue: str = ""
+    played: bool = False
+    away_score: Optional[int] = None
+    home_score: Optional[int] = None
+    user_game: bool = False
+
+
+@dataclass
+class SeasonState:
+    selected_team: str
+    schedule: List[ScheduledGame]
+    records: Dict[str, TeamRecord]
+    ratings: Dict[str, Dict[str, int]]
+    current_user_game_index: int = 0
+    completed_dates: List[str] = field(default_factory=list)
+    last_round_results: List[dict] = field(default_factory=list)
+    season_finished: bool = False
+
+
+VENUES = {
+    "LG 트윈스": "잠실",
+    "두산 베어스": "잠실",
+    "KT 위즈": "수원",
+    "SSG 랜더스": "문학",
+    "KIA 타이거즈": "광주",
+    "삼성 라이온즈": "대구",
+    "롯데 자이언츠": "사직",
+    "한화 이글스": "대전",
+    "NC 다이노스": "창원",
+    "키움 히어로즈": "고척",
 }
 
 
-# ============================================================
-# 2. 데이터 클래스
-# ============================================================
-@dataclass
-class Batter:
-    name: str
-    team: str
-    contact: int = 50
-    power: int = 50
-    discipline: int = 50
-    speed: int = 50
+def generate_round_robin_pairs(teams: List[str]) -> List[List[Tuple[str, str]]]:
+    """10팀 단일 라운드로빈: 9라운드 × 라운드당 5경기."""
+    rotation = teams[:]
+    rounds = []
 
-    plate_appearances: int = 0
-    at_bats: int = 0
-    hits: int = 0
-    doubles: int = 0
-    triples: int = 0
-    home_runs: int = 0
-    walks: int = 0
-    strikeouts: int = 0
-    runs: int = 0
-    rbi: int = 0
+    for round_index in range(len(teams) - 1):
+        pairs = []
+        for i in range(len(teams) // 2):
+            left = rotation[i]
+            right = rotation[-(i + 1)]
 
-    @property
-    def average(self) -> float:
-        return self.hits / self.at_bats if self.at_bats else 0.0
+            # 홈/원정을 교대로 섞습니다.
+            if (round_index + i) % 2 == 0:
+                away, home = left, right
+            else:
+                away, home = right, left
+
+            pairs.append((away, home))
+
+        rounds.append(pairs)
+        rotation = [rotation[0], rotation[-1], *rotation[1:-1]]
+
+    return rounds
 
 
-@dataclass
-class Pitcher:
-    name: str
-    team: str
-    stuff: int = 50
-    control: int = 50
-    stamina: int = 80
-
-    batters_faced: int = 0
-    outs_recorded: int = 0
-    hits_allowed: int = 0
-    walks_allowed: int = 0
-    strikeouts: int = 0
-    runs_allowed: int = 0
-
-    @property
-    def innings_pitched(self) -> str:
-        return f"{self.outs_recorded // 3}.{self.outs_recorded % 3}"
-
-
-@dataclass
-class Team:
-    name: str
-    lineup: List[Batter]
-    pitcher: Pitcher
-    batting_index: int = 0
-    score: int = 0
-    inning_runs: List[int] = field(default_factory=list)
-
-
-@dataclass
-class GameState:
-    away: Team
-    home: Team
-    inning: int = 1
-    half: str = "초"
-    outs: int = 0
-    bases: List[Optional[Batter]] = field(
-        default_factory=lambda: [None, None, None]
-    )
-    game_over: bool = False
-    log: List[str] = field(default_factory=list)
-
-
-# ============================================================
-# 3. 팀 생성 및 향후 실제 데이터 연동
-# ============================================================
-def create_placeholder_team(team_name: str) -> Team:
+def generate_fallback_schedule_2026() -> pd.DataFrame:
     """
-    현재는 임시 선수로 팀을 생성합니다.
-    향후 players.csv를 읽는 함수로 교체할 수 있습니다.
+    공식 CSV가 없을 때 사용하는 720경기 대체 일정입니다.
+    개막일/개막 대진은 2026 실제 정보를 반영하지만,
+    이후 일정은 게임 진행용 라운드로빈 방식으로 생성됩니다.
     """
-    lineup = [
-        Batter(
-            name=f"{team_name.split()[0]} 타자 {i}",
-            team=team_name,
-            **DEFAULT_BATTER_RATING,
+    rows = []
+    game_id = 1
+
+    # 실제 개막 2연전
+    for day_offset in (0, 1):
+        game_date = date(2026, 3, 28) + timedelta(days=day_offset)
+        for away, home in OPENING_MATCHUPS:
+            rows.append(
+                {
+                    "game_id": game_id,
+                    "date": game_date.isoformat(),
+                    "away": away,
+                    "home": home,
+                    "venue": VENUES[home],
+                }
+            )
+            game_id += 1
+
+    # 팀당 상대별 16경기 = 총 720경기.
+    # 개막 2연전 10경기를 제외한 나머지를 생성합니다.
+    pair_count = {
+        tuple(sorted((away, home))): 2
+        for away, home in OPENING_MATCHUPS
+    }
+
+    rounds = generate_round_robin_pairs(KBO_TEAMS)
+    current_date = date(2026, 3, 31)
+    round_pointer = 0
+
+    while game_id <= 720:
+        # 월요일은 이동일로 건너뜁니다.
+        if current_date.weekday() == 0:
+            current_date += timedelta(days=1)
+            continue
+
+        today_pairs = rounds[round_pointer % len(rounds)]
+        added_today = 0
+
+        for base_away, base_home in today_pairs:
+            if game_id > 720:
+                break
+
+            key = tuple(sorted((base_away, base_home)))
+            played_between = pair_count.get(key, 0)
+
+            if played_between >= 16:
+                continue
+
+            # 맞대결 횟수에 따라 홈/원정 균형 조정
+            if played_between % 2 == 0:
+                away, home = base_away, base_home
+            else:
+                away, home = base_home, base_away
+
+            rows.append(
+                {
+                    "game_id": game_id,
+                    "date": current_date.isoformat(),
+                    "away": away,
+                    "home": home,
+                    "venue": VENUES[home],
+                }
+            )
+            pair_count[key] = played_between + 1
+            game_id += 1
+            added_today += 1
+
+        round_pointer += 1
+        current_date += timedelta(days=1)
+
+        if added_today == 0 and all(v >= 16 for v in pair_count.values()):
+            break
+
+    return pd.DataFrame(rows).sort_values(["date", "game_id"]).reset_index(drop=True)
+
+
+def validate_schedule(df: pd.DataFrame) -> pd.DataFrame:
+    required = {"date", "away", "home"}
+    missing = required - set(df.columns)
+    if missing:
+        raise ValueError(
+            "일정 CSV에 필요한 열이 없습니다: " + ", ".join(sorted(missing))
         )
-        for i in range(1, 10)
+
+    result = df.copy()
+    result["date"] = pd.to_datetime(result["date"]).dt.date.astype(str)
+
+    unknown = (
+        set(result["away"].dropna())
+        | set(result["home"].dropna())
+    ) - set(KBO_TEAMS)
+    if unknown:
+        raise ValueError(
+            "팀 이름이 KBO 10개 구단 이름과 일치하지 않습니다: "
+            + ", ".join(sorted(unknown))
+        )
+
+    if "game_id" not in result.columns:
+        result.insert(0, "game_id", range(1, len(result) + 1))
+
+    if "venue" not in result.columns:
+        result["venue"] = result["home"].map(VENUES).fillna("")
+
+    result = result[
+        ["game_id", "date", "away", "home", "venue"]
+    ].sort_values(["date", "game_id"])
+
+    return result.reset_index(drop=True)
+
+
+def dataframe_to_games(
+    df: pd.DataFrame,
+    selected_team: str,
+) -> List[ScheduledGame]:
+    games = []
+    for _, row in df.iterrows():
+        games.append(
+            ScheduledGame(
+                game_id=int(row["game_id"]),
+                game_date=str(row["date"]),
+                away=str(row["away"]),
+                home=str(row["home"]),
+                venue=str(row.get("venue", "")),
+                user_game=selected_team in (row["away"], row["home"]),
+            )
+        )
+    return games
+
+
+def new_season(
+    selected_team: str,
+    schedule_df: pd.DataFrame,
+) -> SeasonState:
+    return SeasonState(
+        selected_team=selected_team,
+        schedule=dataframe_to_games(schedule_df, selected_team),
+        records={
+            team: TeamRecord(team=team)
+            for team in KBO_TEAMS
+        },
+        ratings=copy.deepcopy(DEFAULT_TEAM_RATINGS),
+    )
+
+
+def next_user_game(season: SeasonState) -> Optional[ScheduledGame]:
+    for game in season.schedule:
+        if game.user_game and not game.played:
+            return game
+    return None
+
+
+def poisson_sample(lam: float, rng: random.Random) -> int:
+    """외부 라이브러리 없이 포아송 난수를 생성합니다."""
+    limit = math.exp(-lam)
+    product = 1.0
+    count = 0
+
+    while product > limit:
+        count += 1
+        product *= rng.random()
+
+    return count - 1
+
+
+def expected_runs(
+    offense: int,
+    opponent_pitching: int,
+    opponent_defense: int,
+    home_advantage: float,
+) -> float:
+    edge = (
+        (offense - opponent_pitching) * 0.035
+        + (50 - opponent_defense) * 0.012
+    )
+    return max(2.2, min(7.5, 4.55 + edge + home_advantage))
+
+
+def simulate_score(
+    away: str,
+    home: str,
+    ratings: Dict[str, Dict[str, int]],
+    seed: int,
+) -> Tuple[int, int]:
+    rng = random.Random(seed)
+
+    away_rating = ratings[away]
+    home_rating = ratings[home]
+
+    away_lambda = expected_runs(
+        away_rating["offense"],
+        home_rating["pitching"],
+        home_rating["defense"],
+        0.0,
+    )
+    home_lambda = expected_runs(
+        home_rating["offense"],
+        away_rating["pitching"],
+        away_rating["defense"],
+        0.18,
+    )
+
+    away_score = poisson_sample(away_lambda, rng)
+    home_score = poisson_sample(home_lambda, rng)
+
+    # 12회까지 동점이면 무승부. 약 70%는 연장에서 승부가 난 것으로 처리.
+    if away_score == home_score and rng.random() < 0.70:
+        if rng.random() < 0.48:
+            away_score += 1
+        else:
+            home_score += 1
+
+    return away_score, home_score
+
+
+def apply_result(
+    season: SeasonState,
+    game: ScheduledGame,
+    away_score: int,
+    home_score: int,
+) -> None:
+    if game.played:
+        return
+
+    game.played = True
+    game.away_score = away_score
+    game.home_score = home_score
+
+    away_record = season.records[game.away]
+    home_record = season.records[game.home]
+
+    away_record.runs_for += away_score
+    away_record.runs_against += home_score
+    home_record.runs_for += home_score
+    home_record.runs_against += away_score
+
+    if away_score > home_score:
+        away_record.wins += 1
+        home_record.losses += 1
+    elif home_score > away_score:
+        home_record.wins += 1
+        away_record.losses += 1
+    else:
+        away_record.draws += 1
+        home_record.draws += 1
+
+
+def simulate_date_after_user_game(
+    season: SeasonState,
+    user_game: ScheduledGame,
+    user_score: Tuple[int, int],
+) -> List[dict]:
+    """
+    사용자의 한 경기를 처리하고, 같은 날짜에 편성된 나머지 경기를
+    모두 자동 시뮬레이션합니다.
+    """
+    target_date = user_game.game_date
+    results = []
+
+    apply_result(
+        season,
+        user_game,
+        user_score[0],
+        user_score[1],
+    )
+
+    results.append(
+        {
+            "날짜": target_date,
+            "원정": user_game.away,
+            "원정점수": user_score[0],
+            "홈점수": user_score[1],
+            "홈": user_game.home,
+            "구분": "플레이어 경기",
+        }
+    )
+
+    same_date_games = [
+        game
+        for game in season.schedule
+        if game.game_date == target_date and not game.played
     ]
 
-    pitcher = Pitcher(
-        name=f"{team_name.split()[0]} 선발투수",
-        team=team_name,
-        **DEFAULT_PITCHER_RATING,
-    )
+    for game in same_date_games:
+        away_score, home_score = simulate_score(
+            game.away,
+            game.home,
+            season.ratings,
+            seed=game.game_id * 1009 + len(season.completed_dates),
+        )
+        apply_result(season, game, away_score, home_score)
 
-    return Team(name=team_name, lineup=lineup, pitcher=pitcher)
-
-
-def load_teams_from_csv(csv_file: str = "players.csv") -> Dict[str, Team]:
-    """
-    향후 실제 성적 연동용 함수입니다.
-
-    players.csv 예시 열:
-    team,name,role,batting_order,contact,power,discipline,speed,stuff,control,stamina
-
-    파일이 존재하지 않으면 임시 선수 데이터를 반환합니다.
-    """
-    try:
-        df = pd.read_csv(csv_file)
-    except FileNotFoundError:
-        return {name: create_placeholder_team(name) for name in KBO_TEAMS}
-
-    teams: Dict[str, Team] = {}
-
-    for team_name in KBO_TEAMS:
-        team_df = df[df["team"] == team_name]
-
-        batter_df = (
-            team_df[team_df["role"] == "batter"]
-            .sort_values("batting_order")
-            .head(9)
+        results.append(
+            {
+                "날짜": target_date,
+                "원정": game.away,
+                "원정점수": away_score,
+                "홈점수": home_score,
+                "홈": game.home,
+                "구분": "자동 시뮬레이션",
+            }
         )
 
-        pitcher_df = team_df[team_df["role"] == "pitcher"].head(1)
+    season.completed_dates.append(target_date)
+    season.last_round_results = results
+    season.current_user_game_index += 1
 
-        if len(batter_df) < 9 or pitcher_df.empty:
-            teams[team_name] = create_placeholder_team(team_name)
-            continue
+    if next_user_game(season) is None:
+        season.season_finished = True
 
-        lineup = []
-        for _, row in batter_df.iterrows():
-            lineup.append(
-                Batter(
-                    name=str(row["name"]),
-                    team=team_name,
-                    contact=int(row.get("contact", 50)),
-                    power=int(row.get("power", 50)),
-                    discipline=int(row.get("discipline", 50)),
-                    speed=int(row.get("speed", 50)),
+    return results
+
+
+def standings_dataframe(season: SeasonState) -> pd.DataFrame:
+    records = list(season.records.values())
+    records.sort(
+        key=lambda record: (
+            record.winning_percentage,
+            record.wins,
+            record.runs_for - record.runs_against,
+        ),
+        reverse=True,
+    )
+
+    leader_pct = records[0].winning_percentage if records else 0.0
+    rows = []
+
+    for rank, record in enumerate(records, start=1):
+        if record.wins + record.losses:
+            games_behind = (
+                (
+                    records[0].wins - record.wins
+                    + record.losses - records[0].losses
                 )
+                / 2
+            )
+        else:
+            games_behind = 0.0
+
+        rows.append(
+            {
+                "순위": rank,
+                "팀": record.team,
+                "경기": record.games,
+                "승": record.wins,
+                "패": record.losses,
+                "무": record.draws,
+                "승률": f"{record.winning_percentage:.3f}",
+                "게임차": "-" if rank == 1 else f"{games_behind:.1f}",
+                "득점": record.runs_for,
+                "실점": record.runs_against,
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def team_schedule_dataframe(
+    season: SeasonState,
+    limit: int = 12,
+) -> pd.DataFrame:
+    team_games = [
+        game
+        for game in season.schedule
+        if season.selected_team in (game.away, game.home)
+    ]
+
+    next_unplayed_position = next(
+        (
+            index
+            for index, game in enumerate(team_games)
+            if not game.played
+        ),
+        len(team_games),
+    )
+
+    start = max(0, next_unplayed_position - 3)
+    selected = team_games[start:start + limit]
+
+    rows = []
+    for game in selected:
+        opponent = (
+            game.home
+            if game.away == season.selected_team
+            else game.away
+        )
+        location = "원정" if game.away == season.selected_team else "홈"
+
+        if game.played:
+            selected_score = (
+                game.away_score
+                if game.away == season.selected_team
+                else game.home_score
+            )
+            opponent_score = (
+                game.home_score
+                if game.away == season.selected_team
+                else game.away_score
             )
 
-        p = pitcher_df.iloc[0]
-        pitcher = Pitcher(
-            name=str(p["name"]),
-            team=team_name,
-            stuff=int(p.get("stuff", 50)),
-            control=int(p.get("control", 50)),
-            stamina=int(p.get("stamina", 80)),
-        )
-
-        teams[team_name] = Team(
-            name=team_name,
-            lineup=lineup,
-            pitcher=pitcher,
-        )
-
-    return teams
-
-
-# ============================================================
-# 4. 타석 결과 확률
-# ============================================================
-RESULT_LABELS = {
-    "BB": "볼넷",
-    "SO": "삼진",
-    "OUT": "범타",
-    "1B": "안타",
-    "2B": "2루타",
-    "3B": "3루타",
-    "HR": "홈런",
-}
-
-
-def clamp(value: float, low: float, high: float) -> float:
-    return max(low, min(value, high))
-
-
-def calculate_event_weights(
-    batter: Batter,
-    pitcher: Pitcher,
-) -> Dict[str, float]:
-    """
-    임시 능력치 기반 확률 모델입니다.
-
-    실제 성적 연동 시:
-    - contact: 타율, 삼진율
-    - power: ISO, 장타율, 홈런율
-    - discipline: 볼넷율, 출루율
-    - speed: 3루타율, 주루 지표
-    - stuff: 탈삼진율, 피안타율
-    - control: 볼넷 허용률
-    등에 맞춰 계산식을 수정할 수 있습니다.
-    """
-    contact_edge = (batter.contact - pitcher.stuff) / 100
-    power_edge = (batter.power - pitcher.stuff) / 100
-    discipline_edge = (batter.discipline - pitcher.control) / 100
-
-    weights = {
-        "BB": clamp(0.080 + 0.055 * discipline_edge, 0.035, 0.160),
-        "SO": clamp(0.190 - 0.090 * contact_edge, 0.080, 0.320),
-        "1B": clamp(0.155 + 0.080 * contact_edge, 0.080, 0.240),
-        "2B": clamp(0.047 + 0.030 * power_edge, 0.018, 0.090),
-        "3B": clamp(0.005 + (batter.speed - 50) * 0.00008, 0.001, 0.015),
-        "HR": clamp(0.030 + 0.035 * power_edge, 0.008, 0.085),
-    }
-
-    weights["OUT"] = max(0.20, 1.0 - sum(weights.values()))
-    return weights
-
-
-def choose_plate_appearance_result(
-    batter: Batter,
-    pitcher: Pitcher,
-) -> str:
-    weights = calculate_event_weights(batter, pitcher)
-    events = list(weights.keys())
-    probabilities = list(weights.values())
-    return random.choices(events, weights=probabilities, k=1)[0]
-
-
-# ============================================================
-# 5. 주자 진루와 득점 처리
-# ============================================================
-def score_runner(
-    game: GameState,
-    batting_team: Team,
-    runner: Batter,
-    batter: Batter,
-) -> None:
-    batting_team.score += 1
-    batting_team.inning_runs[-1] += 1
-    runner.runs += 1
-    batter.rbi += 1
-    batting_team.pitcher  # 타입 힌트용 참조
-
-
-def advance_on_walk(
-    game: GameState,
-    batting_team: Team,
-    batter: Batter,
-) -> int:
-    scored = 0
-    first, second, third = game.bases
-
-    if first is not None and second is not None and third is not None:
-        score_runner(game, batting_team, third, batter)
-        scored += 1
-
-    if first is not None and second is not None:
-        game.bases[2] = second
-    elif third is None:
-        game.bases[2] = third
-
-    if first is not None:
-        game.bases[1] = first
-
-    game.bases[0] = batter
-    return scored
-
-
-def advance_runners(
-    game: GameState,
-    batting_team: Team,
-    batter: Batter,
-    bases_gained: int,
-) -> int:
-    scored = 0
-    old_bases = game.bases[:]
-    game.bases = [None, None, None]
-
-    # 기존 주자를 3루 주자부터 처리합니다.
-    for base_index in range(2, -1, -1):
-        runner = old_bases[base_index]
-        if runner is None:
-            continue
-
-        destination = base_index + bases_gained
-
-        # 단타에서는 주력에 따라 2루 주자의 홈 쇄도,
-        # 1루 주자의 3루 진루가 가능하도록 간단히 구현합니다.
-        if bases_gained == 1:
-            if base_index == 1 and random.random() < 0.55 + runner.speed / 500:
-                destination = 3
-            elif base_index == 0 and random.random() < 0.25 + runner.speed / 500:
-                destination = 2
-
-        if destination >= 3:
-            score_runner(game, batting_team, runner, batter)
-            scored += 1
+            if selected_score > opponent_score:
+                result = f"승 {selected_score}:{opponent_score}"
+            elif selected_score < opponent_score:
+                result = f"패 {selected_score}:{opponent_score}"
+            else:
+                result = f"무 {selected_score}:{opponent_score}"
         else:
-            game.bases[destination] = runner
+            result = "예정"
 
-    if bases_gained >= 4:
-        score_runner(game, batting_team, batter, batter)
-        scored += 1
-    else:
-        game.bases[bases_gained - 1] = batter
-
-    return scored
-
-
-# ============================================================
-# 6. 경기 진행
-# ============================================================
-def current_teams(game: GameState) -> Tuple[Team, Team]:
-    if game.half == "초":
-        return game.away, game.home
-    return game.home, game.away
-
-
-def ensure_inning_column(team: Team, inning: int) -> None:
-    while len(team.inning_runs) < inning:
-        team.inning_runs.append(0)
-
-
-def record_log(game: GameState, message: str) -> None:
-    game.log.append(message)
-    if len(game.log) > 200:
-        game.log = game.log[-200:]
-
-
-def play_plate_appearance(game: GameState) -> None:
-    if game.game_over:
-        return
-
-    batting_team, fielding_team = current_teams(game)
-    ensure_inning_column(batting_team, game.inning)
-    ensure_inning_column(fielding_team, game.inning)
-
-    batter = batting_team.lineup[batting_team.batting_index]
-    pitcher = fielding_team.pitcher
-
-    batting_team.batting_index = (
-        batting_team.batting_index + 1
-    ) % len(batting_team.lineup)
-
-    result = choose_plate_appearance_result(batter, pitcher)
-
-    batter.plate_appearances += 1
-    pitcher.batters_faced += 1
-
-    scored = 0
-
-    if result == "BB":
-        batter.walks += 1
-        pitcher.walks_allowed += 1
-        scored = advance_on_walk(game, batting_team, batter)
-
-    elif result == "SO":
-        batter.at_bats += 1
-        batter.strikeouts += 1
-        pitcher.strikeouts += 1
-        pitcher.outs_recorded += 1
-        game.outs += 1
-
-    elif result == "OUT":
-        batter.at_bats += 1
-
-        # 1루 주자가 있고 2아웃 미만이면 낮은 확률로 병살
-        if (
-            game.bases[0] is not None
-            and game.outs < 2
-            and random.random() < 0.12
-        ):
-            game.bases[0] = None
-            game.outs += 2
-            pitcher.outs_recorded += 2
-            result_text = "병살타"
-        else:
-            game.outs += 1
-            pitcher.outs_recorded += 1
-            result_text = "범타"
-
-        record_log(
-            game,
-            f"{game.inning}회{game.half} | {batter.name}: {result_text}",
-        )
-        check_walkoff_or_change_inning(game)
-        return
-
-    else:
-        batter.at_bats += 1
-        batter.hits += 1
-        pitcher.hits_allowed += 1
-
-        bases_gained = {
-            "1B": 1,
-            "2B": 2,
-            "3B": 3,
-            "HR": 4,
-        }[result]
-
-        if result == "2B":
-            batter.doubles += 1
-        elif result == "3B":
-            batter.triples += 1
-        elif result == "HR":
-            batter.home_runs += 1
-
-        scored = advance_runners(
-            game,
-            batting_team,
-            batter,
-            bases_gained,
-        )
-
-    if scored:
-        pitcher.runs_allowed += scored
-
-    record_log(
-        game,
-        (
-            f"{game.inning}회{game.half} | {batter.name}: "
-            f"{RESULT_LABELS[result]}"
-            + (f" · {scored}득점" if scored else "")
-        ),
-    )
-
-    check_walkoff_or_change_inning(game)
-
-
-def check_walkoff_or_change_inning(game: GameState) -> None:
-    # 9회말 이후 홈팀이 앞서면 즉시 끝내기
-    if (
-        game.inning >= 9
-        and game.half == "말"
-        and game.home.score > game.away.score
-    ):
-        game.game_over = True
-        record_log(game, "경기 종료: 홈팀 끝내기 승리")
-        return
-
-    if game.outs < 3:
-        return
-
-    game.outs = 0
-    game.bases = [None, None, None]
-
-    if game.half == "초":
-        # 9회초 종료 시 이미 홈팀이 앞서면 9회말 생략
-        if game.inning >= 9 and game.home.score > game.away.score:
-            game.game_over = True
-            record_log(game, "경기 종료: 홈팀 승리")
-            return
-
-        game.half = "말"
-    else:
-        # 9회말 이후 동점이 아니면 종료, 동점이면 연장
-        if game.inning >= 9 and game.home.score != game.away.score:
-            game.game_over = True
-            record_log(game, "경기 종료")
-            return
-
-        game.inning += 1
-        game.half = "초"
-
-        # 무한 연장 방지: 12회 종료 시 무승부
-        if game.inning > 12:
-            game.game_over = True
-            record_log(game, "12회 종료: 무승부")
-
-
-def play_half_inning(game: GameState) -> None:
-    start_inning = game.inning
-    start_half = game.half
-
-    safety = 0
-    while (
-        not game.game_over
-        and game.inning == start_inning
-        and game.half == start_half
-        and safety < 100
-    ):
-        play_plate_appearance(game)
-        safety += 1
-
-
-def play_full_game(game: GameState) -> None:
-    safety = 0
-    while not game.game_over and safety < 1000:
-        play_plate_appearance(game)
-        safety += 1
-
-
-# ============================================================
-# 7. 화면 표시
-# ============================================================
-def bases_text(bases: List[Optional[Batter]]) -> str:
-    labels = []
-    if bases[0] is not None:
-        labels.append("1루")
-    if bases[1] is not None:
-        labels.append("2루")
-    if bases[2] is not None:
-        labels.append("3루")
-    return " · ".join(labels) if labels else "주자 없음"
-
-
-def scoreboard_dataframe(game: GameState) -> pd.DataFrame:
-    max_innings = max(
-        game.inning,
-        len(game.away.inning_runs),
-        len(game.home.inning_runs),
-        9,
-    )
-
-    columns = [str(i) for i in range(1, max_innings + 1)]
-
-    away_runs = game.away.inning_runs + [""] * (
-        max_innings - len(game.away.inning_runs)
-    )
-    home_runs = game.home.inning_runs + [""] * (
-        max_innings - len(game.home.inning_runs)
-    )
-
-    data = {
-        "팀": [game.away.name, game.home.name],
-        **{
-            inning: [away_runs[i], home_runs[i]]
-            for i, inning in enumerate(columns)
-        },
-        "R": [game.away.score, game.home.score],
-    }
-
-    return pd.DataFrame(data)
-
-
-def lineup_dataframe(team: Team) -> pd.DataFrame:
-    return pd.DataFrame(
-        [
+        rows.append(
             {
-                "타순": index,
-                "선수": batter.name,
-                "타수": batter.at_bats,
-                "안타": batter.hits,
-                "2루타": batter.doubles,
-                "3루타": batter.triples,
-                "홈런": batter.home_runs,
-                "볼넷": batter.walks,
-                "삼진": batter.strikeouts,
-                "타점": batter.rbi,
-                "타율": f"{batter.average:.3f}",
+                "날짜": game.game_date,
+                "구분": location,
+                "상대": opponent,
+                "구장": game.venue,
+                "결과": result,
             }
-            for index, batter in enumerate(team.lineup, start=1)
-        ]
+        )
+
+    return pd.DataFrame(rows)
+
+
+def season_to_json(season: SeasonState) -> str:
+    return json.dumps(
+        asdict(season),
+        ensure_ascii=False,
+        indent=2,
     )
 
 
-def reset_game(away_name: str, home_name: str) -> None:
-    teams = load_teams_from_csv()
-    st.session_state.game = GameState(
-        away=teams[away_name],
-        home=teams[home_name],
+def season_from_json(text: str) -> SeasonState:
+    raw = json.loads(text)
+
+    schedule = [
+        ScheduledGame(**game)
+        for game in raw["schedule"]
+    ]
+    records = {
+        team: TeamRecord(**record)
+        for team, record in raw["records"].items()
+    }
+
+    return SeasonState(
+        selected_team=raw["selected_team"],
+        schedule=schedule,
+        records=records,
+        ratings=raw["ratings"],
+        current_user_game_index=raw.get(
+            "current_user_game_index", 0
+        ),
+        completed_dates=raw.get("completed_dates", []),
+        last_round_results=raw.get("last_round_results", []),
+        season_finished=raw.get("season_finished", False),
     )
 
 
-st.title("⚾ KBO 경기 시뮬레이터")
+def score_selector(label: str, default: int, key: str) -> int:
+    return st.number_input(
+        label,
+        min_value=0,
+        max_value=30,
+        value=default,
+        step=1,
+        key=key,
+    )
+
+
+# ============================================================
+# 화면
+# ============================================================
+st.title("⚾ KBO 시즌 시뮬레이터")
 st.caption(
-    "현재는 10개 구단에 동일한 임시 능력치를 적용한 프로토타입입니다. "
-    "향후 실제 성적 기반 선수 데이터로 교체할 수 있습니다."
+    "한 팀을 선택해 일정 순서대로 시즌을 진행합니다. "
+    "내 경기가 끝나면 같은 날짜의 나머지 경기들이 자동으로 진행됩니다."
 )
 
-with st.sidebar:
-    st.header("경기 설정")
+if "schedule_df" not in st.session_state:
+    st.session_state.schedule_df = generate_fallback_schedule_2026()
 
-    away_name = st.selectbox(
-        "원정팀",
+if "season" not in st.session_state:
+    st.session_state.season = None
+
+with st.sidebar:
+    st.header("시즌 설정")
+
+    uploaded_schedule = st.file_uploader(
+        "공식 일정 CSV 불러오기",
+        type=["csv"],
+        help="열 이름: date, away, home, venue(선택), game_id(선택)",
+    )
+
+    if uploaded_schedule is not None:
+        try:
+            uploaded_df = pd.read_csv(uploaded_schedule)
+            st.session_state.schedule_df = validate_schedule(uploaded_df)
+            st.success(
+                f"일정 {len(st.session_state.schedule_df)}경기를 불러왔습니다."
+            )
+        except Exception as exc:
+            st.error(f"일정 파일 오류: {exc}")
+
+    selected_team = st.selectbox(
+        "플레이할 팀",
         KBO_TEAMS,
         index=3,
     )
 
-    available_home_teams = [
-        team for team in KBO_TEAMS if team != away_name
-    ]
-
-    home_name = st.selectbox(
-        "홈팀",
-        available_home_teams,
-        index=0,
-    )
-
-    if st.button("새 경기 시작", use_container_width=True):
-        reset_game(away_name, home_name)
+    if st.button("새 시즌 시작", use_container_width=True):
+        st.session_state.season = new_season(
+            selected_team,
+            validate_schedule(st.session_state.schedule_df),
+        )
         st.rerun()
 
     st.divider()
-    st.subheader("데이터 연동")
-    st.write(
-        "`players.csv`를 프로젝트 폴더에 추가하면 "
-        "선수명과 능력치를 불러옵니다."
+    st.subheader("저장·불러오기")
+
+    season = st.session_state.season
+    if season is not None:
+        st.download_button(
+            "시즌 저장 파일 다운로드",
+            data=season_to_json(season),
+            file_name=(
+                f"{season.selected_team.replace(' ', '_')}_season.json"
+            ),
+            mime="application/json",
+            use_container_width=True,
+        )
+
+    uploaded_save = st.file_uploader(
+        "시즌 저장 파일 불러오기",
+        type=["json"],
+        key="save_loader",
     )
 
-if "game" not in st.session_state:
-    reset_game(away_name, home_name)
+    if uploaded_save is not None:
+        try:
+            loaded_text = uploaded_save.read().decode("utf-8")
+            st.session_state.season = season_from_json(loaded_text)
+            st.success("저장된 시즌을 불러왔습니다.")
+        except Exception as exc:
+            st.error(f"저장 파일 오류: {exc}")
 
-game: GameState = st.session_state.game
+if st.session_state.season is None:
+    st.subheader("시작 방법")
+    st.write(
+        "왼쪽에서 팀을 고른 뒤 **새 시즌 시작**을 누르세요. "
+        "공식 일정 CSV를 올리지 않으면 개막 대진을 반영한 "
+        "게임용 대체 일정으로 시작합니다."
+    )
 
-st.subheader(f"{game.away.name} vs {game.home.name}")
-st.dataframe(
-    scoreboard_dataframe(game),
-    hide_index=True,
-    use_container_width=True,
+    preview = st.session_state.schedule_df.head(10)
+    st.dataframe(preview, hide_index=True, use_container_width=True)
+    st.stop()
+
+season: SeasonState = st.session_state.season
+next_game = next_user_game(season)
+
+header_col1, header_col2, header_col3 = st.columns(3)
+record = season.records[season.selected_team]
+
+header_col1.metric("내 팀", season.selected_team)
+header_col2.metric(
+    "시즌 전적",
+    f"{record.wins}승 {record.losses}패 {record.draws}무",
+)
+header_col3.metric(
+    "승률",
+    f"{record.winning_percentage:.3f}",
 )
 
-status_col1, status_col2, status_col3, status_col4 = st.columns(4)
-status_col1.metric("이닝", f"{game.inning}회 {game.half}")
-status_col2.metric("아웃", game.outs)
-status_col3.metric("주자", bases_text(game.bases))
-status_col4.metric(
-    "점수",
-    f"{game.away.score} : {game.home.score}",
+main_tab, standings_tab, schedule_tab, ratings_tab = st.tabs(
+    ["경기 진행", "순위표", "내 팀 일정", "팀 능력치"]
 )
 
-batting_team, fielding_team = current_teams(game)
-current_batter = batting_team.lineup[batting_team.batting_index]
-
-st.info(
-    f"타자: **{current_batter.name}**　|　"
-    f"투수: **{fielding_team.pitcher.name}**"
-)
-
-button_col1, button_col2, button_col3 = st.columns(3)
-
-with button_col1:
-    if st.button(
-        "한 타석 진행",
-        disabled=game.game_over,
-        use_container_width=True,
-    ):
-        play_plate_appearance(game)
-        st.rerun()
-
-with button_col2:
-    if st.button(
-        "반 이닝 진행",
-        disabled=game.game_over,
-        use_container_width=True,
-    ):
-        play_half_inning(game)
-        st.rerun()
-
-with button_col3:
-    if st.button(
-        "경기 끝까지 진행",
-        disabled=game.game_over,
-        use_container_width=True,
-    ):
-        play_full_game(game)
-        st.rerun()
-
-if game.game_over:
-    if game.away.score > game.home.score:
-        st.success(
-            f"경기 종료 — {game.away.name} "
-            f"{game.away.score}:{game.home.score} 승리"
-        )
-    elif game.home.score > game.away.score:
-        st.success(
-            f"경기 종료 — {game.home.name} "
-            f"{game.home.score}:{game.away.score} 승리"
+with main_tab:
+    if season.season_finished or next_game is None:
+        st.success("정규시즌 일정을 모두 마쳤습니다.")
+        st.dataframe(
+            standings_dataframe(season),
+            hide_index=True,
+            use_container_width=True,
         )
     else:
-        st.warning(
-            f"경기 종료 — {game.away.score}:{game.home.score} 무승부"
+        st.subheader(
+            f"다음 경기 · {next_game.game_date}"
         )
 
-tab1, tab2, tab3 = st.tabs(
-    ["중계 기록", "원정팀 기록", "홈팀 기록"]
-)
+        away_col, center_col, home_col = st.columns([2, 1, 2])
 
-with tab1:
-    if game.log:
-        for message in reversed(game.log[-30:]):
-            st.write(message)
-    else:
-        st.write("경기를 시작하면 타석 결과가 표시됩니다.")
+        with away_col:
+            st.markdown(f"### {next_game.away}")
+            st.caption("원정팀")
 
-with tab2:
+        with center_col:
+            st.markdown("### VS")
+            st.caption(next_game.venue)
+
+        with home_col:
+            st.markdown(f"### {next_game.home}")
+            st.caption("홈팀")
+
+        st.info(
+            "현재 버전에서는 경기 결과를 자동 시뮬레이션하거나, "
+            "원하는 점수를 직접 입력할 수 있습니다."
+        )
+
+        mode = st.radio(
+            "내 경기 진행 방식",
+            ["자동 시뮬레이션", "점수 직접 입력"],
+            horizontal=True,
+        )
+
+        user_score = None
+
+        if mode == "자동 시뮬레이션":
+            preview_score = simulate_score(
+                next_game.away,
+                next_game.home,
+                season.ratings,
+                seed=next_game.game_id * 7919
+                + season.current_user_game_index,
+            )
+
+            if st.button(
+                "내 경기 진행 + 다른 4경기 자동 진행",
+                type="primary",
+                use_container_width=True,
+            ):
+                simulate_date_after_user_game(
+                    season,
+                    next_game,
+                    preview_score,
+                )
+                st.rerun()
+
+        else:
+            score_col1, score_col2 = st.columns(2)
+            with score_col1:
+                away_score = score_selector(
+                    f"{next_game.away} 점수",
+                    4,
+                    f"away_score_{next_game.game_id}",
+                )
+            with score_col2:
+                home_score = score_selector(
+                    f"{next_game.home} 점수",
+                    3,
+                    f"home_score_{next_game.game_id}",
+                )
+
+            if st.button(
+                "결과 확정 + 다른 경기 자동 진행",
+                type="primary",
+                use_container_width=True,
+            ):
+                simulate_date_after_user_game(
+                    season,
+                    next_game,
+                    (away_score, home_score),
+                )
+                st.rerun()
+
+    if season.last_round_results:
+        st.divider()
+        st.subheader("직전 경기일 전체 결과")
+        st.dataframe(
+            pd.DataFrame(season.last_round_results),
+            hide_index=True,
+            use_container_width=True,
+        )
+
+with standings_tab:
+    st.subheader("KBO 순위")
     st.dataframe(
-        lineup_dataframe(game.away),
+        standings_dataframe(season),
         hide_index=True,
         use_container_width=True,
     )
-    st.write(
-        f"선발투수: {game.away.pitcher.name} | "
-        f"{game.away.pitcher.innings_pitched}이닝 | "
-        f"{game.away.pitcher.strikeouts}K | "
-        f"{game.away.pitcher.runs_allowed}실점"
+    st.caption(
+        "승률은 무승부를 제외한 승÷(승+패)로 계산합니다."
     )
 
-with tab3:
+with schedule_tab:
+    st.subheader(f"{season.selected_team} 최근·다음 일정")
     st.dataframe(
-        lineup_dataframe(game.home),
+        team_schedule_dataframe(season),
         hide_index=True,
         use_container_width=True,
     )
+
+with ratings_tab:
+    st.subheader("팀 능력치")
     st.write(
-        f"선발투수: {game.home.pitcher.name} | "
-        f"{game.home.pitcher.innings_pitched}이닝 | "
-        f"{game.home.pitcher.strikeouts}K | "
-        f"{game.home.pitcher.runs_allowed}실점"
+        "현재는 모든 팀이 50으로 동일합니다. "
+        "나중에 실제 선수 성적을 합산해 팀 공격·투수·수비 능력치로 바꿀 수 있습니다."
+    )
+
+    rating_rows = []
+    for team in KBO_TEAMS:
+        rating = season.ratings[team]
+        rating_rows.append(
+            {
+                "팀": team,
+                "공격": rating["offense"],
+                "투수": rating["pitching"],
+                "수비": rating["defense"],
+            }
+        )
+
+    st.dataframe(
+        pd.DataFrame(rating_rows),
+        hide_index=True,
+        use_container_width=True,
     )
