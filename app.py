@@ -11,7 +11,7 @@ import streamlit as st
 
 
 st.set_page_config(
-    page_title="KBO 감독 시즌 시뮬레이터",
+    page_title="KBO 감독 시즌 시뮬레이터 v5",
     page_icon="⚾",
     layout="wide",
 )
@@ -56,11 +56,14 @@ DEFAULT_TEAM_RATINGS = {
 }
 
 
+
 @dataclass
 class Player:
     name: str
     team: str
     role: str
+    position: str = ""
+    lineup_slot: str = ""
     contact: int = 50
     power: int = 50
     discipline: int = 50
@@ -174,53 +177,131 @@ class SeasonState:
     season_finished: bool = False
 
 
-def create_team_roster(team_name: str) -> TeamGameState:
-    short = team_name.split()[0]
+LINEUP_SLOTS = ["C", "1B", "2B", "SS", "3B", "LF", "CF", "RF", "DH"]
+SLOT_POSITION_RULES = {
+    "C": ["포수"],
+    "1B": ["내야수"],
+    "2B": ["내야수"],
+    "SS": ["내야수"],
+    "3B": ["내야수"],
+    "LF": ["외야수"],
+    "CF": ["외야수"],
+    "RF": ["외야수"],
+    "DH": ["포수", "내야수", "외야수"],
+}
 
-    lineup = [
-        Player(
-            name=f"{short} 선발타자 {i}",
-            team=team_name,
-            role="batter",
-        )
-        for i in range(1, 10)
-    ]
 
-    bench = [
-        Player(
-            name=f"{short} 벤치타자 {i}",
-            team=team_name,
-            role="batter",
-        )
-        for i in range(1, 6)
-    ]
+def load_player_database() -> pd.DataFrame:
+    path = "players_2026_2025_weighted_ratings.csv"
+    df = pd.read_csv(path)
+    numeric = ["contact", "power", "discipline", "speed", "stuff", "control", "stamina"]
+    for column in numeric:
+        df[column] = pd.to_numeric(df[column], errors="coerce").fillna(50).astype(int)
+    if "position" not in df.columns:
+        df["position"] = ""
+    return df
 
-    pitchers = [
-        Player(
-            name=f"{short} 선발투수",
-            team=team_name,
-            role="pitcher",
-            stamina=85,
-        ),
-        *[
-            Player(
-                name=f"{short} 불펜투수 {i}",
-                team=team_name,
-                role="pitcher",
-                stamina=35,
-            )
-            for i in range(1, 7)
-        ],
-    ]
 
-    pitchers[0].used = True
+PLAYER_DATABASE = load_player_database()
 
-    return TeamGameState(
-        name=team_name,
-        lineup=lineup,
-        bench=bench,
-        pitchers=pitchers,
+
+def row_to_player(row: pd.Series, lineup_slot: str = "") -> Player:
+    return Player(
+        name=str(row["name"]),
+        team=str(row["team"]),
+        role=str(row["role"]),
+        position=str(row.get("position", "")),
+        lineup_slot=lineup_slot,
+        contact=int(row["contact"]),
+        power=int(row["power"]),
+        discipline=int(row["discipline"]),
+        speed=int(row["speed"]),
+        stuff=int(row["stuff"]),
+        control=int(row["control"]),
+        stamina=int(row["stamina"]),
     )
+
+
+def hitter_overall(row: pd.Series) -> float:
+    return (
+        row["contact"] * 0.35
+        + row["power"] * 0.30
+        + row["discipline"] * 0.23
+        + row["speed"] * 0.12
+    )
+
+
+def pick_best_by_position(
+    hitters: pd.DataFrame,
+    chosen_indices: set,
+    positions: List[str],
+) -> Optional[pd.Series]:
+    pool = hitters[
+        (~hitters.index.isin(chosen_indices))
+        & (hitters["position"].isin(positions))
+    ].copy()
+    if pool.empty:
+        return None
+    pool = pool.sort_values(["overall", "contact", "power"], ascending=False)
+    return pool.iloc[0]
+
+
+def build_position_balanced_lineup(hitters: pd.DataFrame) -> Tuple[List[Player], List[Player]]:
+    hitters = hitters.copy()
+    hitters["overall"] = hitters.apply(hitter_overall, axis=1)
+    chosen_indices = set()
+    lineup_rows: List[Tuple[str, pd.Series]] = []
+
+    for slot in LINEUP_SLOTS:
+        allowed_positions = SLOT_POSITION_RULES[slot]
+        row = pick_best_by_position(hitters, chosen_indices, allowed_positions)
+        if row is None and slot != "DH":
+            # 특정 포지션 선수가 부족한 경우에만 예외적으로 남은 타자 중 최고 선수를 넣습니다.
+            row = pick_best_by_position(
+                hitters,
+                chosen_indices,
+                ["포수", "내야수", "외야수"],
+            )
+        if row is None:
+            raise ValueError("선발 라인업을 구성할 타자 데이터가 부족합니다.")
+        chosen_indices.add(row.name)
+        lineup_rows.append((slot, row))
+
+    # 실제 타순은 출루/컨택/파워 밸런스 기준으로 재정렬합니다.
+    def batting_order_score(item: Tuple[str, pd.Series]) -> float:
+        slot, row = item
+        if slot in ["C", "1B", "LF", "RF", "DH"]:
+            return row["overall"] + row["power"] * 0.08
+        return row["overall"] + row["speed"] * 0.05 + row["discipline"] * 0.04
+
+    lineup_rows = sorted(lineup_rows, key=batting_order_score, reverse=True)
+    lineup = [row_to_player(row, lineup_slot=slot) for slot, row in lineup_rows]
+
+    bench_pool = hitters[~hitters.index.isin(chosen_indices)].copy()
+    bench_pool = bench_pool.sort_values(["overall", "contact"], ascending=False)
+    bench = [row_to_player(row) for _, row in bench_pool.head(7).iterrows()]
+    return lineup, bench
+
+
+def create_team_roster(team_name: str) -> TeamGameState:
+    team_df = PLAYER_DATABASE[PLAYER_DATABASE["team"] == team_name].copy()
+    hitters = team_df[team_df["role"] == "batter"].copy()
+    pitchers_df = team_df[team_df["role"] == "pitcher"].copy()
+
+    lineup, bench = build_position_balanced_lineup(hitters)
+
+    pitchers_df["starter_score"] = (
+        pitchers_df["stuff"] * 0.42
+        + pitchers_df["control"] * 0.33
+        + pitchers_df["stamina"] * 0.25
+    )
+    pitchers_df = pitchers_df.sort_values("starter_score", ascending=False)
+    pitchers = [row_to_player(row) for _, row in pitchers_df.head(8).iterrows()]
+
+    if len(lineup) < 9 or len(pitchers) < 2:
+        raise ValueError(f"{team_name} 선수 데이터가 부족합니다.")
+    pitchers[0].used = True
+    return TeamGameState(name=team_name, lineup=lineup, bench=bench, pitchers=pitchers)
 
 
 def generate_round_robin_pairs(
@@ -714,10 +795,12 @@ def replace_batter(
     outgoing = team.lineup[lineup_index]
 
     incoming.used = True
+    incoming.lineup_slot = outgoing.lineup_slot
     team.lineup[lineup_index] = incoming
 
     return (
-        f"대타 교체: {outgoing.name} → {incoming.name} "
+        f"대타·수비 교체: {outgoing.name}({outgoing.lineup_slot}) → "
+        f"{incoming.name}({incoming.lineup_slot}) "
         f"({lineup_index + 1}번 타순)"
     )
 
@@ -984,7 +1067,13 @@ def lineup_dataframe(team: TeamGameState) -> pd.DataFrame:
     return pd.DataFrame([
         {
             "타순": index + 1,
+            "수비": player.lineup_slot,
+            "등록포지션": player.position,
             "선수": player.name,
+            "컨택": player.contact,
+            "파워": player.power,
+            "선구안": player.discipline,
+            "주력": player.speed,
             "타수": player.ab,
             "안타": player.h,
             "홈런": player.hr,
@@ -1086,15 +1175,15 @@ def season_from_json(text: str) -> SeasonState:
 
 
 if "schedule_df" not in st.session_state:
-    st.session_state.schedule_df = generate_schedule()
+    st.session_state.schedule_df = pd.read_csv("schedule_2026_fixed.csv")
 
 if "season" not in st.session_state:
     st.session_state.season = None
 
 
-st.title("⚾ KBO 감독 시즌 시뮬레이터")
+st.title("⚾ KBO 감독 시즌 시뮬레이터 v5")
 st.caption(
-    "사용자 팀 경기는 직접 진행하고 선수 교체를 지시합니다. "
+    "사용자 팀 경기는 포지션별 선발 라인업으로 직접 진행하고 선수 교체를 지시합니다. "
     "같은 날짜의 다른 경기들은 다음 경기로 넘어갈 때 계산됩니다."
 )
 
@@ -1178,8 +1267,8 @@ top2.metric(
 top3.metric("승률", f"{record.pct:.3f}")
 
 
-game_tab, standings_tab, results_tab = st.tabs(
-    ["내 경기", "순위표", "직전 경기일 결과"]
+game_tab, standings_tab, results_tab, roster_tab = st.tabs(
+    ["내 경기", "순위표", "직전 경기일 결과", "선수 능력치"]
 )
 
 with game_tab:
@@ -1213,7 +1302,7 @@ with game_tab:
         ]
 
         st.info(
-            f"타자: **{current_batter.name}**　|　"
+            f"타자: **{current_batter.name}** ({current_batter.lineup_slot})　|　"
             f"투수: **{fielding_team.pitcher.name}**"
         )
 
@@ -1263,28 +1352,39 @@ with game_tab:
                         f"{i + 1}번 {player.name}": i
                         for i, player in enumerate(user_team.lineup)
                     }
-                    bench_options = {
-                        player.name: i
-                        for i, player in enumerate(user_team.bench)
-                    }
-
                     selected_lineup = st.selectbox(
                         "교체할 타순",
                         list(lineup_options),
                     )
-                    selected_bench = st.selectbox(
-                        "투입할 벤치 선수",
-                        list(bench_options),
+                    target_index = lineup_options[selected_lineup]
+                    target_slot = user_team.lineup[target_index].lineup_slot
+                    allowed = SLOT_POSITION_RULES.get(
+                        target_slot, ["포수", "내야수", "외야수"]
                     )
-
-                    if st.button("대타 교체 확정"):
-                        message = replace_batter(
-                            user_team,
-                            lineup_options[selected_lineup],
-                            bench_options[selected_bench],
+                    filtered_bench = {
+                        f"{player.name} ({player.position})": i
+                        for i, player in enumerate(user_team.bench)
+                        if player.position in allowed
+                    }
+                    if not filtered_bench:
+                        st.warning(
+                            f"{target_slot} 자리에 들어갈 수 있는 벤치 선수가 없습니다. "
+                            "DH는 모든 야수, 포수/내야/외야 슬롯은 같은 등록 포지션만 허용합니다."
                         )
-                        add_log(game, message)
-                        st.rerun()
+                    else:
+                        selected_bench = st.selectbox(
+                            "투입할 벤치 선수",
+                            list(filtered_bench),
+                        )
+
+                        if st.button("대타·수비 교체 확정"):
+                            message = replace_batter(
+                                user_team,
+                                target_index,
+                                filtered_bench[selected_bench],
+                            )
+                            add_log(game, message)
+                            st.rerun()
                 else:
                     st.write("사용 가능한 벤치 타자가 없습니다.")
 
@@ -1395,3 +1495,12 @@ with results_tab:
             "첫 경기 종료 후 다음 경기로 넘어가면 "
             "해당 날짜의 전체 결과가 표시됩니다."
         )
+
+
+with roster_tab:
+    st.subheader(f"{season.selected_team} 선수 능력치")
+    display_cols = ["name", "position", "role", "contact", "power", "discipline", "speed", "stuff", "control", "stamina", "rating_source"]
+    team_ratings = PLAYER_DATABASE[PLAYER_DATABASE["team"] == season.selected_team][display_cols].copy()
+    team_ratings.columns = ["선수", "포지션", "역할", "컨택", "파워", "선구안", "주력", "구위", "제구", "체력", "산정 방식"]
+    st.dataframe(team_ratings, hide_index=True, use_container_width=True)
+    st.caption("규정 타석·규정 이닝권 선수는 2026 성적 기반, 그 외 선수는 리그 평균 회귀값입니다.")
